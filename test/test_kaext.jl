@@ -384,13 +384,44 @@ end
 # eigensolver is rocSOLVER's batched hegvd, in either precision.
 @testitem "KAExt intensities on AMDGPU" tags=[:gpu, :amdgpu] setup=[KAModels] begin
     using .KAModels: fcc_afm, entangled_dimers, test_device_intensities, test_device_instability, test_vendor_bogoliubov
-    import AMDGPU
+    import AMDGPU, LinearAlgebra, Random
     backend = AMDGPU.ROCBackend()
 
     @test Sunny.device_precision(backend) == Float64
     # n = 8 and n = 48
     for precision in (Float64, Float32), L in (4, 24)
         test_vendor_bogoliubov(backend, precision; L)
+    end
+
+    # Batches split over several calls of rocSOLVER's hegvd: the 5 Hamiltonians
+    # of `test_vendor_bogoliubov` in calls of 2, 2 and 1
+    ext = Base.get_extension(Sunny, :KAAMDGPUExt)
+    max_batch = ext.HEGVD_MAX_BATCH[]
+    try
+        ext.HEGVD_MAX_BATCH[] = 2
+        for precision in (Float64, Float32)
+            test_vendor_bogoliubov(backend, precision; L=4)
+        end
+    finally
+        ext.HEGVD_MAX_BATCH[] = max_batch
+    end
+
+    # A batch of 150k Hamiltonians with n = 8, as in a powder average, failed in
+    # a single call of rocSOLVER's hegvd. With the default limit per call, every
+    # copy of one Hamiltonian gives the energies of the host.
+    let n = 8, nb = 150_000
+        A = randn(Random.Xoshiro(1), ComplexF64, n, n)
+        H1 = A * A' + LinearAlgebra.I
+        E_h = Sunny.bogoliubov!(zeros(ComplexF64, n, n), copy(H1))
+        H_d = AMDGPU.ROCArray(repeat(H1, 1, 1, nb))
+        T_d = AMDGPU.zeros(ComplexF64, n, n, nb)
+        E_d = AMDGPU.zeros(Float64, n, nb)
+        status = AMDGPU.ROCVector{Int32}(undef, nb)
+        Sunny.vendor_bogoliubov!(T_d, E_d, H_d, nb, status)
+        @test all(==(0), Array(status))
+        E = Array(E_d)
+        @test E[:, 1] ≈ E_h rtol=1e-10
+        @test maximum(abs, E .- E[:, 1]) <= 1e-10 * maximum(abs, E_h)
     end
     for eigensolver in (:vendor, :jacobi, :host), precision in (Float64, Float32)
         for mode in (:dipole, :SUN)

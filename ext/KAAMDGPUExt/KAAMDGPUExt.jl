@@ -71,13 +71,30 @@ function Sunny.vendor_bogoliubov!(T::ROCArray{Complex{F}, 3}, E::ROCArray{F, 2},
     return
 end
 
+# The most Hamiltonians per call of rocSOLVER's hegvd. A single call for a batch
+# of 150k Hamiltonians with n = 8, in Float64 on an MI250X, failed with
+# rocblas_status_internal_error, from a powder average whose batch size
+# `Sunny.susceptibility_poles` chose from the free device memory, without
+# rocSOLVER's workspace. Larger batches are solved by successive calls of at
+# most this size, which also bounds that workspace. It may be changed by
+# `Base.get_extension(Sunny, :KAAMDGPUExt).HEGVD_MAX_BATCH[] = m`.
+const HEGVD_MAX_BATCH = Ref(16384)
+
 function hegvd!(T::ROCArray{Complex{F}, 3}, H, λ, status, nb) where F
     n = size(H, 1)
-    # The off-diagonal of the intermediate tridiagonal form
-    offdiag = ROCMatrix{F}(undef, n, nb)
+    chunk = clamp(HEGVD_MAX_BATCH[], 1, max(nb, 1))
+    # The off-diagonal of the intermediate tridiagonal form, reused by each call
+    offdiag = ROCMatrix{F}(undef, n, chunk)
     try
-        hegvd_strided_batched(F)(rocBLAS.handle(), rocSOLVER.rocblas_eform_ax, rocSOLVER.rocblas_evect_original,
-                                 rocBLAS.rocblas_fill_lower, n, T, n, n^2, H, n, n^2, λ, n, offdiag, n, status, nb)
+        # Each call acts on the m Hamiltonians from b0 + 1, through pointers
+        # offset into the strided batches, and their columns of λ and status
+        GC.@preserve T H λ status for b0 in 0:chunk:nb-1
+            m = min(chunk, nb - b0)
+            hegvd_strided_batched(F)(rocBLAS.handle(), rocSOLVER.rocblas_eform_ax, rocSOLVER.rocblas_evect_original,
+                                     rocBLAS.rocblas_fill_lower, n, pointer(T, b0*n^2 + 1), n, n^2,
+                                     pointer(H, b0*n^2 + 1), n, n^2, pointer(λ, b0*n + 1), n, offdiag, n,
+                                     pointer(status, b0 + 1), m)
+        end
     finally
         AMDGPU.unsafe_free!(offdiag)
     end
