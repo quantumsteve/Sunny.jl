@@ -278,7 +278,7 @@ end
 # terms of each linear index of [cell, i, j] are in CSR form, `real_ptr`, as
 # are the excluded couplings, which are few: the linear index, winding and
 # tensor of each.
-struct EwaldTensorCacheDevice{F, VI, V3, VM}
+struct EwaldTensorCacheDevice{F, VI, V3, VM, VN}
     dims        :: NTuple{3, Int32}
     na          :: Int
     params      :: EwaldTensorParams{F}
@@ -289,12 +289,13 @@ struct EwaldTensorCacheDevice{F, VI, V3, VM}
     ex_index    :: VI
     ex_winding  :: V3
     ex_mats     :: VM
+    modes       :: VN
 end
 
 EwaldTensorCacheDevice{F}(dims, na, params, positions::V3, real_ptr::VI, real_shifts::V3, real_mats::VM, ex_index::VI,
-                          ex_winding::V3, ex_mats::VM) where {F, VI, V3, VM} =
-    EwaldTensorCacheDevice{F, VI, V3, VM}(dims, na, params, positions, real_ptr, real_shifts, real_mats, ex_index,
-                                          ex_winding, ex_mats)
+                          ex_winding::V3, ex_mats::VM, modes::VN) where {F, VI, V3, VM, VN} =
+    EwaldTensorCacheDevice{F, VI, V3, VM, VN}(dims, na, params, positions, real_ptr, real_shifts, real_mats, ex_index,
+                                             ex_winding, ex_mats, modes)
 
 Adapt.adapt_structure(to, c::EwaldTensorCacheDevice{F}) where F = EwaldTensorCacheDevice{F}(adapt_fields(to, c)...)
 
@@ -306,6 +307,8 @@ function EwaldTensorCacheDevice{F}(backend, cache::Sunny.EwaldTensorCache) where
     terms = vec(real_terms)
     LI = LinearIndices((prod(dims), na, na))
     LC = LinearIndices(dims)
+    modes = [Sunny.SVector{3, Int32}(m1, m2, m3)
+             for m1 in -mmax[1]:mmax[1], m2 in -mmax[2]:mmax[2], m3 in -mmax[3]:mmax[3]]
     return EwaldTensorCacheDevice{F}(
         Int32.(dims), na, params,
         to_backend(backend, F, cryst.positions),
@@ -315,6 +318,7 @@ function EwaldTensorCacheDevice{F}(backend, cache::Sunny.EwaldTensorCache) where
         to_backend(backend, Int32[LI[LC[(mod.(bond.n, dims) .+ 1)...], bond.i, bond.j] for (; bond) in excluded]),
         to_backend(backend, F, [Vec3(fld.(bond.n, dims)) for (; bond) in excluded]),
         to_backend(backend, F, [A_loc for (; A_loc) in excluded]),
+        to_backend(backend, modes),
     )
 end
 

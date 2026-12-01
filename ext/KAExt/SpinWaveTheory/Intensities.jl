@@ -85,7 +85,7 @@ function Sunny.susceptibility_poles(swt_d::SpinWaveTheoryDevice, qpts; batch_siz
 
     # Up to three complex n×n matrices per wavevector (H, T, and the scratch of
     # the Jacobi eigensolver) dominate memory, unless the Ewald tensor does
-    nÃ = isnothing(ewald) ? 0 : 9 * ncells(ewald.cache) * ewald.cache.na^2
+    nÃ = isnothing(ewald) ? 0 : 9 * (ncells(ewald.cache) * ewald.cache.na^2 + length(ewald.cache.modes))
     bytes_per_q = 2sizeof(F) * (3n^2 + 2n*Nobs + Nobs^2*K + nÃ) + sizeof(F)*n*(1 + K)
     batch_size = clamp(something(batch_size, budget ÷ bytes_per_q), 1, max(Nq, 1))
 
@@ -98,6 +98,8 @@ function Sunny.susceptibility_poles(swt_d::SpinWaveTheoryDevice, qpts; batch_siz
     A = KA.allocate(backend, Complex{F}, (Nobs, n, batch_size))
     Ã = isnothing(ewald) ? nothing :
         KA.allocate(backend, Sunny.SMatrix{3, 3, Complex{F}, 9}, (ncells(ewald.cache), ewald.cache.na, ewald.cache.na, batch_size))
+    Ak = isnothing(ewald) ? nothing :
+        KA.allocate(backend, Sunny.SMatrix{3, 3, F, 9}, (length(ewald.cache.modes), batch_size))
     scratch = residues_scratch(measure_mode, backend, F, Nobs, K, batch_size)
 
     for iq0 in 0:batch_size:Nq-1
@@ -107,7 +109,7 @@ function Sunny.susceptibility_poles(swt_d::SpinWaveTheoryDevice, qpts; batch_siz
         qs_global = [cryst.recipvecs * Vec3(q) for q in qs]
         qs_global_d = to_backend(backend, F, qs_global)
 
-        excitations_supercell!(T, E, H, Ã, swt_d, qs_supercell; threaded)
+        excitations_supercell!(T, E, H, Ã, Ak, swt_d, qs_supercell; threaded)
 
         # Linearized observables, and their amplitudes in each band
         observable_vectors!(backend)(u, observable_coefs, swt_d.measure, qs_global_d, Nf; ndrange=(Na, Nobs, nb))
@@ -167,8 +169,8 @@ end
 # Mirrors `Sunny.excitations_supercell!` for the wavevectors `qs_supercell`,
 # which fill the first batches of H, T and E. Ã is scratch for the Ewald tensor,
 # or `nothing` without dipole-dipole interactions.
-function excitations_supercell!(T, E, H, Ã, swt_d::SpinWaveTheoryDevice, qs_supercell; threaded)
-    hamiltonian_matrix!(H, Ã, swt_d, qs_supercell)
+function excitations_supercell!(T, E, H, Ã, Ak, swt_d::SpinWaveTheoryDevice, qs_supercell; threaded)
+    hamiltonian_matrix!(H, Ã, Ak, swt_d, qs_supercell)
     KA.synchronize(swt_d.backend)
     bogoliubov_batched!(T, E, H, swt_d, qs_supercell; threaded)
 end
@@ -176,7 +178,7 @@ end
 # Mirrors `Sunny.hamiltonian_matrix!` for the wavevectors `qs_supercell`: the
 # quadratic table, then the Ewald term and the Hermitian part of H, then the
 # regularization, in the order of the host
-function hamiltonian_matrix!(H, Ã, swt_d::SpinWaveTheoryDevice, qs_supercell)
+function hamiltonian_matrix!(H, Ã, Ak, swt_d::SpinWaveTheoryDevice, qs_supercell)
     (; backend, quadratic_table, ewald, regularization) = swt_d
     F = precision_of(swt_d)
     n = size(H, 1)
@@ -185,7 +187,7 @@ function hamiltonian_matrix!(H, Ã, swt_d::SpinWaveTheoryDevice, qs_supercell)
     accum_table!(backend)(H, quadratic_table, qs_supercell_d, isnothing(ewald) ? regularization : zero(F);
                                 ndrange=(n, nb))
     if !isnothing(ewald)
-        accum_ewald_batched!(H, Ã, ewald, qs_supercell, qs_supercell_d)
+        accum_ewald_batched!(H, Ã, Ak, ewald, qs_supercell, qs_supercell_d)
         hermitianpart!(backend)(H, regularization; ndrange=(n, n, nb))
     end
 end
@@ -193,14 +195,17 @@ end
 # H += T† Ã(q) T for each wavevector, as `Sunny.accum_ewald!`. Ã is scratch for
 # the Ewald tensor at each wavevector, as `Sunny.ewald_interaction_tensor`
 # gives it.
-function accum_ewald_batched!(H, Ã, ewald::QuadraticEwaldDevice{F}, qs_supercell, qs_supercell_d) where F
+function accum_ewald_batched!(H, Ã, Ak, ewald::QuadraticEwaldDevice{F}, qs_supercell, qs_supercell_d) where F
     (; cache) = ewald
     backend = KA.get_backend(H)
     n = size(H, 1)
     nb = length(qs_supercell)
     ewald_qs = Sunny.ewald_wavevector.(qs_supercell)
     (qs, q0s, q0_zeros) = (first.(ewald_qs), getindex.(ewald_qs, 2), last.(ewald_qs))
-    ewald_interaction_tensor!(backend)(Ã, cache, to_backend(backend, F, qs), to_backend(backend, F, q0s), to_backend(backend, q0_zeros);
+    q0s_d = to_backend(backend, F, q0s)
+    q0_zeros_d = to_backend(backend, q0_zeros)
+    ewald_fourier_tensors!(backend)(Ak, cache, q0s_d, q0_zeros_d; ndrange=(length(cache.modes), nb))
+    ewald_interaction_tensor!(backend)(Ã, cache, to_backend(backend, F, qs), q0s_d, q0_zeros_d, Ak;
                                        ndrange=(ncells(cache), cache.na, cache.na, nb))
     accum_ewald!(backend)(H, Ã, ewald, qs_supercell_d; ndrange=(n, nb))
 end

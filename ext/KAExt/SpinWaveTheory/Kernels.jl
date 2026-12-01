@@ -23,9 +23,10 @@ end
 # `cell` the linear index of a cell of the supercell. The Fourier modes and the
 # real-space terms sum in the order of the host. The phases of the Fourier modes
 # are one `cis` each, rather than products of 1D factors.
-@inline function ewald_entry(cache::EwaldTensorCacheDevice{F}, q, q0, q0_zero, ncells, na, cell, i, j) where F
+@inline function ewald_entry(cache::EwaldTensorCacheDevice{F}, q, q0, q0_zero, Ak_vals, b,
+                             ncells, na, cell, i, j) where F
     (; params, positions, real_ptr, real_shifts, real_mats) = cache
-    (; dims, recipvecs, mmax, kmax², σ², invV) = params
+    (; dims) = params
     c = cell - 1
     c1 = c % dims[1]
     c2 = (c ÷ dims[1]) % dims[2]
@@ -33,16 +34,11 @@ end
     x = (Sunny.SVector{3, F}(c1, c2, c3) + positions[j] - positions[i]) ./ Sunny.SVector{3, F}(dims)
 
     acc = zero(Sunny.SMatrix{3, 3, Complex{F}, 9})
-    for m1 in -mmax[1]:mmax[1], m2 in -mmax[2]:mmax[2], m3 in -mmax[3]:mmax[3]
-        # The k = 0 mode is the `demag` term instead
-        if !(q0_zero && m1 == 0 && m2 == 0 && m3 == 0)
-            mq = Sunny.SVector{3, F}(m1, m2, m3) + q0
-            k = recipvecs * mq
-            k² = dot(k, k)
-            if k² <= kmax²
-                Aₖ = (invV * exp(-σ² * k² / 2) / k²) * (k * k')
-                acc += cis(-F(2π) * dot(mq, x)) * Aₖ
-            end
+    for m_idx in eachindex(cache.modes)
+        Ak = Ak_vals[m_idx, b]
+        if !iszero(Ak)
+            mq = Sunny.SVector{3, F}(cache.modes[m_idx]) + q0
+            acc += cis(-F(2π) * dot(mq, x)) * Ak
         end
     end
 
@@ -60,7 +56,8 @@ end
 # host, the zero-offset cell is completed by Hermiticity, then the excluded
 # couplings are removed. A single call of `ewald_entry`, which is inlined,
 # keeps the kernel small: a call per branch tripled the compile time on POCL.
-@kernel function ewald_interaction_tensor!(Ã, @Const(cache), @Const(qs), @Const(q0s), @Const(q0_zeros))
+@kernel function ewald_interaction_tensor!(Ã, @Const(cache), @Const(qs), @Const(q0s), @Const(q0_zeros),
+                                          @Const(Ak_vals))
     cell, i, j, b = @index(Global, NTuple)
     (; ex_index, ex_winding, ex_mats) = cache
     F = real(eltype(eltype(Ã)))
@@ -71,7 +68,7 @@ end
     q0_zero = q0_zeros[b]
     flip = cell == 1 && i > j
     (i′, j′) = flip ? (j, i) : (i, j)
-    v = ewald_entry(cache, q, q0, q0_zero, ncells, na, cell, i′, j′)
+    v = ewald_entry(cache, q, q0, q0_zero, Ak_vals, b, ncells, na, cell, i′, j′)
     flip && (v = v')
     idx = cell + ncells * ((i - 1) + na * (j - 1))
     for e in eachindex(ex_index)
@@ -80,6 +77,24 @@ end
         end
     end
     Ã[cell, i, j, b] = v
+end
+
+# Precompute the q-dependent reciprocal tensors once per Fourier mode and
+# wavevector, rather than once per Ewald matrix entry.
+@kernel function ewald_fourier_tensors!(Ak_vals, @Const(cache), @Const(q0s), @Const(q0_zeros))
+    m_idx, b = @index(Global, NTuple)
+    (; recipvecs, kmax², σ², invV) = cache.params
+    F = invV |> typeof
+    m = cache.modes[m_idx]
+    if q0_zeros[b] && all(iszero, m)
+        Ak_vals[m_idx, b] = zero(Sunny.SMatrix{3, 3, F, 9})
+        return
+    end
+    k = recipvecs * (Sunny.SVector{3, F}(m) + q0s[b])
+    k² = dot(k, k)
+    Ak_vals[m_idx, b] = k² <= kmax² ?
+        (invV * exp(-σ² * k² / 2) / k²) * (k * k') :
+        zero(Sunny.SMatrix{3, 3, F, 9})
 end
 
 # H += T† Ã(q) T, the Ewald pair term of each wavevector b, mirroring
