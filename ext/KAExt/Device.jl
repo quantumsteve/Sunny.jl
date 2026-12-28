@@ -16,6 +16,14 @@ precision_type(::Type{F}, ::Type{Sunny.SArray{S, E, N, L}}) where {F, S, E, N, L
 # extension overrides it
 Sunny.device_precision(_) = Float64
 
+# See `Sunny.host_view`
+Sunny.host_view(x::Array, nb; copy) = (x, true)
+function Sunny.host_view(x::AbstractArray, nb; copy)
+    dims = (size(x)[1:end-1]..., nb)
+    copy || return (Array{eltype(x)}(undef, dims), false)
+    return (Array(view(x, (Base.OneTo(d) for d in dims)...)), false)
+end
+
 # The coefficients of `Sunny.ExpandedBesselIntegral` in precision F
 struct BesselIntegralDevice{F}
     A :: F
@@ -168,13 +176,11 @@ precision_of(::SpinWaveTheoryDevice{F}) where F = F
 
 # Whether an extension provides `Sunny.vendor_bogoliubov!` for `backend` in
 # precision F, for n×n matrices
-Sunny.vendor_bogoliubov_max_size(_) = typemax(Int)
-Sunny.vendor_bogoliubov_min_default_size(_) = 1
-function has_vendor_bogoliubov(backend, F, n)
+function has_vendor_bogoliubov(backend, F)
     H = KA.allocate(backend, Complex{F}, (2, 2, 1))
     E = KA.allocate(backend, F, (2, 1))
     status = KA.allocate(backend, Int32, 1)
-    return applicable(Sunny.vendor_bogoliubov!, H, E, H, 1, status) && n <= Sunny.vendor_bogoliubov_max_size(backend)
+    return applicable(Sunny.vendor_bogoliubov!, H, E, H, 1, status)
 end
 
 # The Jacobi kernel uses one thread per wavevector, with strided memory access,
@@ -192,17 +198,13 @@ end
 function resolve_eigensolver_name(backend, eigensolver, n, F)
     if isnothing(eigensolver)
         backend isa KA.CPU && return :host
-        if has_vendor_bogoliubov(backend, F, n) && n >= Sunny.vendor_bogoliubov_min_default_size(backend)
+        if has_vendor_bogoliubov(backend, F)
             return :vendor
         end
         return n <= 8 ? :jacobi : :host
     end
     eigensolver in (:host, :jacobi, :vendor) || error("Unknown eigensolver $(repr(eigensolver)); use :host, :jacobi or :vendor")
-    if eigensolver == :vendor && !has_vendor_bogoliubov(backend, F, n)
-        max_n = Sunny.vendor_bogoliubov_max_size(backend)
-        if n > max_n
-            error("Vendor eigensolver for $backend supports at most $(max_n ÷ 2) bands, got $(n ÷ 2); use :host or :jacobi")
-        end
+    if eigensolver == :vendor && !has_vendor_bogoliubov(backend, F)
         error("No vendor eigensolver for $backend in $F; load its package (e.g. CUDA or AMDGPU) or use :jacobi")
     end
     return eigensolver
@@ -231,11 +233,10 @@ Goldstone modes, remain stable.
 
 The batched `eigensolver` for the Bogoliubov transformation may be `:host`
 (LAPACK on the host), `:vendor` (cuSOLVER or rocSOLVER, the default when CUDA
-or AMDGPU is loaded, or a Householder–QL kernel on Metal for at most 128 bands),
+or AMDGPU is loaded, or LAPACK on shared memory on Metal),
 or `:jacobi` (a portable kernel, efficient for small matrices).
 The default is `:host` for `KernelAbstractions.CPU()`. Otherwise it is
-`:vendor` if available, except `:jacobi` on Metal for at most 2 bands, else
-`:jacobi` for at most 4 bands and `:host` beyond.
+`:vendor` if available, else `:jacobi` for at most 4 bands and `:host` beyond.
 
 Dipole-dipole interactions are supported, with their Ewald sums on device.
 

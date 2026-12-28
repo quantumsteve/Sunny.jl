@@ -79,7 +79,7 @@ function bogoliubov_batched!(::HostEigensolver, T, E, H, swt_d, qs_supercell; th
     on_host = H isa Array{ComplexF64}
     (H_h, T_h, E_h) = on_host ? (H, T, E) : (Array(view(H, :, :, 1:nb)), similar(Array{ComplexF64}, n, n, nb), similar(Array{Float64}, n, nb))
     newbuf() = (ws = Sunny.BogoliubovWorkspace(L), Hm = zeros(ComplexF64, n, n))
-    Sunny.foreach_chunked(newbuf, 1:nb; threaded) do (; ws, Hm), b
+    Sunny.foreach_chunked(newbuf, 1:nb; threaded, warn_blas=true) do (; ws, Hm), b
         copyto!(Hm, view(H_h, :, :, b))
         ε = Sunny.bogoliubov_or_throw!(() -> Sunny.instability_message(swt, qs_supercell[b]), ws, Hm)
         view(T_h, :, :, b) .= ws.T

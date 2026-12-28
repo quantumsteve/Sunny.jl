@@ -3,33 +3,58 @@ import LinearAlgebra: BlasInt
 # Storage for `bogoliubov!`, holding the transformation `T` and energies `ε`
 # that it produces, together with the LAPACK scratch space that `eigen!` would
 # otherwise allocate on every call.
-struct BogoliubovWorkspace
-    T     :: Matrix{ComplexF64}   # Transformation, as documented by `excitations!`
-    ε     :: Vector{Float64}      # Signed energies, in the same grouping
-    Tscr  :: Matrix{ComplexF64}   # Scratch for the reordering below
-    εscr  :: Vector{Float64}
-    work  :: Vector{ComplexF64}   # LAPACK scratch for zhegvd
-    rwork :: Vector{Float64}
+struct BogoliubovWorkspace{F <: Union{Float32, Float64}}
+    T     :: Matrix{Complex{F}}   # Transformation, as documented by `excitations!`
+    ε     :: Vector{F}            # Signed energies, in the same grouping
+    Tscr  :: Matrix{Complex{F}}   # Scratch for the reordering below
+    εscr  :: Vector{F}
+    work  :: Vector{Complex{F}}   # LAPACK scratch for zhegvd, or chegvd for Float32
+    rwork :: Vector{F}
     iwork :: Vector{BlasInt}
     info  :: Base.RefValue{BlasInt}
 end
 
-function BogoliubovWorkspace(L::Int)
+BogoliubovWorkspace(L::Int) = BogoliubovWorkspace{Float64}(L)
+
+# With `output=false`, `T` and `ε` are empty, for use with the method of
+# `bogoliubov!` that takes them as arguments, e.g., as views of a batch.
+function BogoliubovWorkspace{F}(L::Int; output=true) where F
     n = 2L
+    m = output ? n : 0
     # Minimum scratch sizes documented for ZHEGVD with jobz = 'V' and n > 1
     # (always true here, since n = 2L).
-    return BogoliubovWorkspace(zeros(ComplexF64, n, n), zeros(n), zeros(ComplexF64, n, n), zeros(n),
-                               zeros(ComplexF64, 2n + n^2), zeros(1 + 5n + 2n^2), zeros(BlasInt, 3 + 5n),
-                               Ref(BlasInt(0)))
+    return BogoliubovWorkspace{F}(zeros(Complex{F}, m, m), zeros(F, m), zeros(Complex{F}, n, n), zeros(F, n),
+                                  zeros(Complex{F}, 2n + n^2), zeros(F, 1 + 5n + 2n^2), zeros(BlasInt, 3 + 5n),
+                                  Ref(BlasInt(0)))
+end
+
+# LAPACK's zhegvd or chegvd, with jobz = 'V' and uplo = 'U'
+for (fn, F) in ((:zhegvd_, Float64), (:chegvd_, Float32))
+    @eval function hegvd!(ws::BogoliubovWorkspace{$F}, T::Matrix{Complex{$F}}, ε::Vector{$F}, H::Matrix{Complex{$F}}, n)
+        (; work, rwork, iwork, info) = ws
+        ccall((BLAS.@blasfunc($fn), LinearAlgebra.libblastrampoline), Cvoid,
+              (Ref{BlasInt}, Ref{UInt8}, Ref{UInt8}, Ref{BlasInt},
+               Ptr{Complex{$F}}, Ref{BlasInt}, Ptr{Complex{$F}}, Ref{BlasInt},
+               Ptr{$F}, Ptr{Complex{$F}}, Ref{BlasInt}, Ptr{$F},
+               Ref{BlasInt}, Ptr{BlasInt}, Ref{BlasInt}, Ptr{BlasInt},
+               Clong, Clong),
+              1, 'V', 'U', n, T, n, H, n, ε, work, length(work), rwork,
+              length(rwork), iwork, length(iwork), info, 1, 1)
+        return
+    end
 end
 
 # Bogoliubov transformation that diagonalizes a quadratic bosonic Hamiltonian,
 # allowing for anomalous terms. The general procedure derives from Colpa,
 # Physica A, 93A, 327-353 (1978). Overwrites data in H. The returned energies
 # alias `ws.ε`, and so are valid only until the next call on the same workspace.
-function bogoliubov!(ws::BogoliubovWorkspace, H::Matrix{ComplexF64})
-    (; T, ε, Tscr, εscr, work, rwork, iwork, info) = ws
-    n = size(T, 1)
+bogoliubov!(ws::BogoliubovWorkspace{F}, H::Matrix{Complex{F}}) where F = bogoliubov!(ws, ws.T, ws.ε, H)
+
+# As above, but writing the transformation to `T` and the energies to `ε`, which
+# may be views of a batch, e.g., `Matrix` and `Vector` wrapped around its memory
+function bogoliubov!(ws::BogoliubovWorkspace{F}, T::Matrix{Complex{F}}, ε::Vector{F}, H::Matrix{Complex{F}}) where F
+    (; Tscr, εscr, info) = ws
+    n = size(H, 1)
     L = div(n, 2)
     @assert size(H) == (n, n)
     # `eigen!` rejects a non-finite matrix before reaching LAPACK, which is not
@@ -45,14 +70,7 @@ function bogoliubov!(ws::BogoliubovWorkspace, H::Matrix{ComplexF64})
 
     # Solve generalized eigenvalue problem, Ĩ t = λ H t, for columns t of T. This is
     # `eigen!(Hermitian(T), Hermitian(H))` with every allocation hoisted into `ws`.
-    ccall((BLAS.@blasfunc(zhegvd_), LinearAlgebra.libblastrampoline), Cvoid,
-          (Ref{BlasInt}, Ref{UInt8}, Ref{UInt8}, Ref{BlasInt},
-           Ptr{ComplexF64}, Ref{BlasInt}, Ptr{ComplexF64}, Ref{BlasInt},
-           Ptr{Float64}, Ptr{ComplexF64}, Ref{BlasInt}, Ptr{Float64},
-           Ref{BlasInt}, Ptr{BlasInt}, Ref{BlasInt}, Ptr{BlasInt},
-           Clong, Clong),
-          1, 'V', 'U', n, T, n, H, n, ε, work, length(work), rwork,
-          length(rwork), iwork, length(iwork), info, 1, 1)
+    hegvd!(ws, T, ε, H, n)
     info[] < 0 && throw(ArgumentError("Invalid argument #$(-info[]) to LAPACK zhegvd"))
     info[] > 0 && throw(PosDefException(info[]))
 
@@ -98,7 +116,7 @@ end
 
 # Like `bogoliubov!`, but a Hamiltonian that is not positive definite throws an
 # `InstabilityError` with the message `msg()`, built only on failure
-function bogoliubov_or_throw!(msg, ws::BogoliubovWorkspace, H::Matrix{ComplexF64})
+function bogoliubov_or_throw!(msg, ws::BogoliubovWorkspace{F}, H::Matrix{Complex{F}}) where F
     try
         return bogoliubov!(ws, H)
     catch err

@@ -185,20 +185,8 @@ extension_fns = [
 
 # Batched Bogoliubov transformation by a vendor library, as
 # `vendor_bogoliubov!(T, E, H, nb, status)`. Methods are defined by
-# ext/KACUDAExt, ext/KAAMDGPUExt and ext/KAMetalExt, and KAExt documents the
-# status codes.
+# ext/KACUDAExt and ext/KAAMDGPUExt, and KAExt documents the status codes.
 function vendor_bogoliubov! end
-
-# The largest matrix size n of `vendor_bogoliubov!` for a backend, as
-# `vendor_bogoliubov_max_size(backend)`. Unlimited by default in ext/KAExt, and
-# limited by ext/KAMetalExt.
-function vendor_bogoliubov_max_size end
-
-# The smallest matrix size n for which `vendor_bogoliubov!` is the default
-# eigensolver of a backend, as `vendor_bogoliubov_min_default_size(backend)`.
-# 1 by default in ext/KAExt, and raised by ext/KAMetalExt, where the Jacobi
-# kernel is faster for the smallest matrices.
-function vendor_bogoliubov_min_default_size end
 
 # Batched amplitudes A[:, :, b] = u[:, :, b]† T[:, :, b] of the first `nb`
 # wavevectors by a vendor BLAS, as `vendor_amplitudes!(A, u, T, nb)`. Methods are
@@ -219,6 +207,13 @@ function device_free_memory end
 # The default floating point type of `to_device` for a KernelAbstractions
 # backend. KAExt defines Float64, and backend-specific extensions may override it.
 function device_precision end
+
+# A host `Array` for the first `nb` slices along the last dimension of a device
+# array `x`, as the tuple `(A, aliased)`. If `aliased`, A shares memory with
+# `x`, as for shared storage on Metal, and writes to A are seen by the device.
+# Otherwise A is a copy of x if `copy`, and is uninitialized if not. KAExt
+# defines the copying fallback, and ext/KAMetalExt avoids the copy.
+function host_view end
 
 for (_pkg, fns) in extension_fns
     for fn in fns
